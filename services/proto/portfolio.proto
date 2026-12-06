@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package portfolio;
+
+service PortfolioService {
+    rpc ApplyTrade (TradeRequest) returns (TradeResponse);
+}
+
+message TradeRequest {
+    string order_id = 1;
+    int32 user_id = 2;
+    string symbol = 3;
+    int32 quantity = 4;
+    int64 price_cents = 5;
+    string side = 6;
+}
+
+message TradeResponse {
+    bool success = 1;
+    string message = 2;
+    int64 cash_balance_cents = 3;
+    bool already_applied = 4;
+}
