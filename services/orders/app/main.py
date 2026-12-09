@@ -120,15 +120,20 @@ def health():
 def create_order(
     order_req: OrderCreate,
     response: Response,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: str = Header(alias="Idempotency-Key"),
     db: Session = Depends(get_db)
 ):
-    key = (idempotency_key or "").strip() or str(uuid.uuid4())
+    key = idempotency_key.strip()
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Idempotency-Key non può essere vuota"
+        )
 
     # 1. Controllo idempotenza: se la chiave esiste già, gestiamo replay o conflitto
     existing = db.query(Order).filter(
         Order.idempotency_key == key
-    ).first()
+    ).with_for_update().first()
 
     if existing is not None:
         if not same_order_payload(existing, order_req):
@@ -180,59 +185,33 @@ def create_order(
                 detail="Ordine con questa Idempotency-Key già in elaborazione"
             )
 
-    # 3. Se SELL, verifichiamo che il portafoglio esista e possieda il titolo
-    if order.side == "SELL":
-        try:
-            portfolio = get_portfolio(order.user_id)
-        except HTTPException as exc:
-            order.status = "RETRYABLE"
-            order.reason = exc.detail
-            db.commit()
-            raise
-
-        if portfolio is None:
-            return mark_rejected(db, order, "Portafoglio non trovato")
-
-        holding = next(
-            (h for h in portfolio.get("holdings", []) if h["symbol"] == order.symbol),
-            None
-        )
-        if holding is None:
-            return mark_rejected(db, order, "Non possiedi questo titolo")
-        if holding["quantity"] < order.quantity:
-            return mark_rejected(db, order, "Quantità di azioni insufficiente")
-
-    # 4. Controllo esistenza simbolo e prezzo di mercato aggiornato
-    try:
-        price_data = get_latest_price(order.symbol)
-    except HTTPException as exc:
-        order.status = "RETRYABLE"
-        order.reason = exc.detail
-        db.commit()
-        raise
-
-    if price_data is None:
-        # Simbolo assente in marketdata.db: proviamo a verificarlo e scaricarlo da Yahoo Finance
-        try:
-            collect_res = collect_symbol_price(order.symbol, period="1mo")
-        except HTTPException as exc:
-            order.status = "RETRYABLE"
-            order.reason = exc.detail
-            db.commit()
-            raise
-
-        if order.symbol not in collect_res.get("collected_symbols", []):
-            err_msg = collect_res.get("failed_symbols", {}).get(
-                order.symbol,
-                f"Simbolo inesistente o prezzi non disponibili per {order.symbol}"
-            )
-            if "Errore durante il recupero" in err_msg:
+    # Se l'ordine aveva già risolto il prezzo (retry dopo errore gRPC), riusiamo lo stesso price_cents
+    if order.price_cents is not None:
+        price_cents = order.price_cents
+    else:
+        # 3. Se SELL, verifichiamo che il portafoglio esista e possieda il titolo
+        if order.side == "SELL":
+            try:
+                portfolio = get_portfolio(order.user_id)
+            except HTTPException as exc:
                 order.status = "RETRYABLE"
-                order.reason = err_msg
+                order.reason = exc.detail
                 db.commit()
-                raise HTTPException(status_code=503, detail=err_msg)
-            return mark_rejected(db, order, err_msg)
+                raise
 
+            if portfolio is None:
+                return mark_rejected(db, order, "Portafoglio non trovato")
+
+            holding = next(
+                (h for h in portfolio.get("holdings", []) if h["symbol"] == order.symbol),
+                None
+            )
+            if holding is None:
+                return mark_rejected(db, order, "Non possiedi questo titolo")
+            if holding["quantity"] < order.quantity:
+                return mark_rejected(db, order, "Quantità di azioni insufficiente")
+
+        # 4. Controllo esistenza simbolo e prezzo di mercato aggiornato
         try:
             price_data = get_latest_price(order.symbol)
         except HTTPException as exc:
@@ -242,38 +221,69 @@ def create_order(
             raise
 
         if price_data is None:
-            return mark_rejected(
-                db, order, f"Simbolo inesistente o prezzi non disponibili per {order.symbol}"
-            )
+            # Simbolo assente in marketdata.db: proviamo a verificarlo e scaricarlo da Yahoo Finance
+            try:
+                collect_res = collect_symbol_price(order.symbol, period="1mo")
+            except HTTPException as exc:
+                order.status = "RETRYABLE"
+                order.reason = exc.detail
+                db.commit()
+                raise
 
-    # Se il prezzo salvato NON è aggiornato, lo aggiorniamo e restituiamo errore 409
-    if price_data.get("is_stale", False):
-        updated = False
-        try:
-            collect_res = collect_symbol_price(order.symbol, period="5d")
-            updated = order.symbol in collect_res.get("collected_symbols", [])
-        except HTTPException:
+            if order.symbol not in collect_res.get("collected_symbols", []):
+                err_msg = collect_res.get("failed_symbols", {}).get(
+                    order.symbol,
+                    f"Simbolo inesistente o prezzi non disponibili per {order.symbol}"
+                )
+                if "Errore durante il recupero" in err_msg:
+                    order.status = "RETRYABLE"
+                    order.reason = err_msg
+                    db.commit()
+                    raise HTTPException(status_code=503, detail=err_msg)
+                return mark_rejected(db, order, err_msg)
+
+            try:
+                price_data = get_latest_price(order.symbol)
+            except HTTPException as exc:
+                order.status = "RETRYABLE"
+                order.reason = exc.detail
+                db.commit()
+                raise
+
+            if price_data is None:
+                return mark_rejected(
+                    db, order, f"Simbolo inesistente o prezzi non disponibili per {order.symbol}"
+                )
+
+        # Se il prezzo salvato NON è aggiornato, lo aggiorniamo e restituiamo errore 409
+        if price_data.get("is_stale", False):
             updated = False
+            try:
+                collect_res = collect_symbol_price(order.symbol, period="5d")
+                updated = order.symbol in collect_res.get("collected_symbols", [])
+            except HTTPException:
+                updated = False
 
-        order.status = "RETRYABLE"
-        if updated:
-            msg = "Prezzo non aggiornato, raccolta eseguita: riprova l'ordine"
-            status_code = 409
-        else:
-            msg = "Prezzo non aggiornato e aggiornamento fallito, riprova più tardi"
-            status_code = 503
-        order.reason = msg
-        db.commit()
-        raise HTTPException(status_code=status_code, detail=msg)
+            order.status = "RETRYABLE"
+            if updated:
+                msg = "Prezzo non aggiornato, raccolta eseguita: riprova l'ordine"
+                status_code = 409
+            else:
+                msg = "Prezzo non aggiornato e aggiornamento fallito, riprova più tardi"
+                status_code = 503
+            order.reason = msg
+            db.commit()
+            raise HTTPException(status_code=status_code, detail=msg)
 
-    price_cents = int(
-        (Decimal(str(price_data["close"])) * Decimal("100")).quantize(
-            Decimal("1"), rounding=ROUND_HALF_UP
+        price_cents = int(
+            (Decimal(str(price_data["close"])) * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
         )
-    )
-    order.price_cents = price_cents
-    order.price_date = date.fromisoformat(price_data["date"])
-    order.price_is_stale = False
+        order.price_cents = price_cents
+        order.price_date = date.fromisoformat(price_data["date"])
+        order.price_is_stale = False
+        db.commit()
 
     # 5. Chiamata gRPC verso Portfolio passando order.id per l'idempotenza at-most-once
     try:
