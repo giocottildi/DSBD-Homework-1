@@ -1,4 +1,5 @@
-# REPORT — Architettura del Paper Trading
+# REPORT — Architettura del progetto
+# Milone, Arcoria, Musumeci
 
 Questo documento descrive in modo semplice come è organizzato il progetto, come comunicano i servizi, quali timeout e retry sono stati scelti, come funziona l'idempotenza e che cosa succede quando due richieste entrano in conflitto.
 
