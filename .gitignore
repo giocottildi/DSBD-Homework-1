@@ -6,11 +6,6 @@ __pycache__/
 
 # Database SQLite locali
 *.db
-*.db-wal
-*.db-shm
-
-# Backup iniziale
-backup_stato_iniziale.tar.gz
 
 # Test cache
 .pytest_cache/
