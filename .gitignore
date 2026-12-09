@@ -1,0 +1,16 @@
+# Virtualenv e IDE
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+
+# Database SQLite locali
+*.db
+*.db-wal
+*.db-shm
+
+# Backup iniziale
+backup_stato_iniziale.tar.gz
+
+# Test cache
+.pytest_cache/

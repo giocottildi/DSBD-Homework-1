@@ -1,0 +1,226 @@
+services:
+  # =========================================================================
+  # Database PostgreSQL isolati (database-per-service)
+  # =========================================================================
+  users-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${USERS_DB_NAME:-users_db}
+      POSTGRES_USER: ${USERS_DB_USER:-users_user}
+      POSTGRES_PASSWORD: ${USERS_DB_PASSWORD:-users_pass}
+    volumes:
+      - users_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - users_db_net
+
+  marketdata-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${MARKETDATA_DB_NAME:-marketdata_db}
+      POSTGRES_USER: ${MARKETDATA_DB_USER:-marketdata_user}
+      POSTGRES_PASSWORD: ${MARKETDATA_DB_PASSWORD:-marketdata_pass}
+    volumes:
+      - marketdata_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - marketdata_db_net
+
+  portfolio-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PORTFOLIO_DB_NAME:-portfolio_db}
+      POSTGRES_USER: ${PORTFOLIO_DB_USER:-portfolio_user}
+      POSTGRES_PASSWORD: ${PORTFOLIO_DB_PASSWORD:-portfolio_pass}
+    volumes:
+      - portfolio_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - portfolio_db_net
+
+  orders-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${ORDERS_DB_NAME:-orders_db}
+      POSTGRES_USER: ${ORDERS_DB_USER:-orders_user}
+      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD:-orders_pass}
+    volumes:
+      - orders_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - orders_db_net
+
+  # =========================================================================
+  # Microservizi interni (nessuna porta esposta sull'host)
+  # =========================================================================
+  users:
+    build:
+      context: .
+      dockerfile: services/users/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${USERS_DB_USER:-users_user}:${USERS_DB_PASSWORD:-users_pass}@users-db:5432/${USERS_DB_NAME:-users_db}
+    depends_on:
+      users-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - services_net
+      - users_db_net
+
+  marketdata:
+    build:
+      context: .
+      dockerfile: services/marketdata/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${MARKETDATA_DB_USER:-marketdata_user}:${MARKETDATA_DB_PASSWORD:-marketdata_pass}@marketdata-db:5432/${MARKETDATA_DB_NAME:-marketdata_db}
+      USERS_URL: http://users:8002
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-5.0}
+      ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
+    depends_on:
+      marketdata-db:
+        condition: service_healthy
+      users:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - services_net
+      - marketdata_db_net
+
+  portfolio:
+    build:
+      context: .
+      dockerfile: services/portfolio/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:-portfolio_user}:${PORTFOLIO_DB_PASSWORD:-portfolio_pass}@portfolio-db:5432/${PORTFOLIO_DB_NAME:-portfolio_db}
+      USERS_URL: http://users:8002
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-5.0}
+      PORTFOLIO_GRPC_PORT: "50051"
+    depends_on:
+      portfolio-db:
+        condition: service_healthy
+      users:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - services_net
+      - portfolio_db_net
+
+  orders:
+    build:
+      context: .
+      dockerfile: services/orders/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:-orders_user}:${ORDERS_DB_PASSWORD:-orders_pass}@orders-db:5432/${ORDERS_DB_NAME:-orders_db}
+      MARKETDATA_URL: http://marketdata:8001
+      PORTFOLIO_URL: http://portfolio:8003
+      PORTFOLIO_GRPC_ADDR: portfolio:50051
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-5.0}
+      COLLECT_TIMEOUT: ${COLLECT_TIMEOUT:-30.0}
+      GRPC_TIMEOUT: ${GRPC_TIMEOUT:-3.0}
+    depends_on:
+      orders-db:
+        condition: service_healthy
+      marketdata:
+        condition: service_healthy
+      portfolio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - services_net
+      - orders_db_net
+
+  # =========================================================================
+  # Client Gateway (unico container accessibile dall'esterno)
+  # =========================================================================
+  client:
+    build:
+      context: .
+      dockerfile: services/client/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${CLIENT_BIND_IP:-127.0.0.1}:${CLIENT_PORT:-8000}:8000"
+    environment:
+      USERS_URL: http://users:8002
+      MARKETDATA_URL: http://marketdata:8001
+      PORTFOLIO_URL: http://portfolio:8003
+      ORDERS_URL: http://orders:8004
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-5.0}
+      COLLECT_TIMEOUT: ${COLLECT_TIMEOUT:-30.0}
+    depends_on:
+      users:
+        condition: service_healthy
+      marketdata:
+        condition: service_healthy
+      portfolio:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - services_net
+
+networks:
+  services_net:
+  users_db_net:
+  marketdata_db_net:
+  portfolio_db_net:
+  orders_db_net:
+
+volumes:
+  users_pgdata:
+  marketdata_pgdata:
+  portfolio_pgdata:
+  orders_pgdata:
